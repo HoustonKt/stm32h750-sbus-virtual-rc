@@ -1,0 +1,12 @@
+; 内部 Flash 128 KiB，LQFP100 STM32H750VBT6。
+; 使用 AXI SRAM，USB 采用 PIO。RESET 启动向量必须在镜像开头。
+LR_FLASH 0x08000000 0x00020000 {
+    ER_FLASH 0x08000000 0x00020000 {
+        *.o (RESET, +First)
+        *(InRoot$$Sections)
+        .ANY (+RO)
+    }
+    RW_AXI 0x24000000 0x00080000 {
+        .ANY (+RW +ZI)
+    }
+}

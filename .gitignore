@@ -1,0 +1,14 @@
+/.build/
+/.venv/
+/Release/
+__pycache__/
+/.cube-cache/
+/Keil/Objects_*/
+/Keil/Listings_*/
+/Keil/DebugConfig/
+/Keil/*.lst
+/Keil/*.uvguix.*
+/Keil/*.uvmpw
+/Keil/*.scvd
+*.dep
+*.crf
