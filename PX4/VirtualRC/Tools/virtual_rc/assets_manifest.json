@@ -1,0 +1,57 @@
+[
+  {
+    "path": "assets/grassland_m6.sdf",
+    "bytes": 2169,
+    "sha256": "3be707b327e4c171456d38b0a4396e271f8ff6848fc7af0c8cb5d9b6ca8b4445"
+  },
+  {
+    "path": "assets/models/grassland/materials/textures/grassland.png",
+    "bytes": 53274627,
+    "sha256": "383300968f55a011b5af0487c830adbdb7a06c7ed7a3fdc3d974ddb36b2bf0e0"
+  },
+  {
+    "path": "assets/models/grassland/meshes/grassland.dae",
+    "bytes": 2893,
+    "sha256": "6acb91af73f82160bd9571827d93796e7e4bd83a907d0c46d530d0c90a412b22"
+  },
+  {
+    "path": "assets/models/grassland/model.config",
+    "bytes": 290,
+    "sha256": "5c9bbad529c0ba1f458bfda0438c4fb460474b11b2c7280ce882b0ab61e10256"
+  },
+  {
+    "path": "assets/models/grassland/model.sdf",
+    "bytes": 739,
+    "sha256": "a1ae4ed61f9b19c5d4803b0f2e93bc47c104a3090b9d73cbea0ac9699a001d4f"
+  },
+  {
+    "path": "assets/models/m6_1700/meshes/canopy.dae",
+    "bytes": 45788,
+    "sha256": "1e4f014e67cf33a9b74847fcf8060d37d98a76e9264ec0fa1ede1a026acca7a8"
+  },
+  {
+    "path": "assets/models/m6_1700/meshes/propeller.dae",
+    "bytes": 5611,
+    "sha256": "6c1ae5511ace01222de7354fce899dd9e7ed9d2feeecd234d9c15d54d51d0aef"
+  },
+  {
+    "path": "assets/models/m6_1700/model.config",
+    "bytes": 295,
+    "sha256": "57f1c2bbcdaeb52f37ae34a6c2085cdb294fc4e31bfc08fd901695649101633c"
+  },
+  {
+    "path": "assets/models/m6_1700/model.sdf",
+    "bytes": 40778,
+    "sha256": "13754dd9ed68cf28471ca92c9255dca7f4950468b58cb829d416ef383c9274ad"
+  },
+  {
+    "path": "assets/original_parameters_v117.bson",
+    "bytes": 866,
+    "sha256": "a9cfafc7d08913143ba7727ed27f66c03af86fadaf8be9dbf3bcfa78575bda07"
+  },
+  {
+    "path": "assets/px4/4060_gz_m6_1700",
+    "bytes": 2724,
+    "sha256": "8a1e707477711d9646b12acbb158db0b3e6136781d5f201bf033c55be2f4c377"
+  }
+]

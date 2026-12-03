@@ -97,7 +97,7 @@ STM32 在接收有效帧结构时赋序号和时间，带失联标志的帧也�
 
 ## PX4 v1.18.0 SITL 与 QGC
 
-Virtual RC 需要 WSL2 中已安装支持 VRC1 的 PX4 v1.18.0 SITL 接收模块及 `Tools/virtual_rc` 启动脚本。此工程提供 STM32 固件和 Windows 转发器。请先按所用 PX4 项目的 `Tools/virtual_rc/readme.md` 准备 Gazebo 和接收端。
+Virtual RC 需要 WSL2 中已安装支持 VRC1 的 PX4 v1.18.0 SITL 接收模块及 `Tools/virtual_rc` 启动脚本。此工程提供 STM32 固件和 Windows 转发器。PX4 v1.18.0 接收模块、集成补丁、协议及校准说明见 [PX4 Virtual RC](PX4/VirtualRC/README.md)。
 
 先确认 QGC 活动载具是仿真机，保持未解锁。此 WSL 启动器默认 instance 3、MAVLink 系统 ID 4。普通与 Virtual RC 启动器共用该默认实例，切换时先退出当前 SITL。
 
@@ -160,4 +160,4 @@ cl /nologo /std:c11 /utf-8 /W4 /WX /IApp\Inc /Fo.build\ /Fe.build\check_protocol
 
 ## 许可证
 
-项目原创代码和文档采用 [MIT](LICENSE)。`Vendor/`、Keil 烧录算法以及固件中包含的第三方组件适用各自的许可证。第三方许可和来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。STM32CubeH7 依赖固定到 v1.12.1。 [STM32CubeH7 源码](https://github.com/STMicroelectronics/STM32CubeH7/tree/v1.12.1) · [Keil STM32H7 DFP](https://www.keil.arm.com/packs/stm32h7xx_dfp-keil/)
+STM32 工程的原创代码和文档采用 [MIT](LICENSE)。[PX4 Virtual RC 模块](PX4/VirtualRC/README.md)随附 BSD 3-Clause 许可证。`Vendor/`、Keil 烧录算法以及固件中包含的第三方组件适用各自的许可证。第三方许可和来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。STM32CubeH7 依赖固定到 v1.12.1。 [STM32CubeH7 源码](https://github.com/STMicroelectronics/STM32CubeH7/tree/v1.12.1) · [Keil STM32H7 DFP](https://www.keil.arm.com/packs/stm32h7xx_dfp-keil/)

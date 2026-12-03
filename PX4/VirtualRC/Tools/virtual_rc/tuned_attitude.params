@@ -1,0 +1,25 @@
+# M6 SITL only. Firmware 49febef5ca10e621f95a595591087fd956dbae9a.
+# Roll/pitch AND yaw. Filename retained for existing links.
+# Rate P/I/D and K form one set; do not multiply again.
+# Yaw candidate uses K=1.2 P=0.56 I=0.025 (range-safe equivalent gains).
+# Original log: log_0_2026-10-26-15-57-50.ulg
+4	1	MC_ROLL_P	4	9
+4	1	MC_ROLLRATE_P	0.16	9
+4	1	MC_ROLLRATE_I	0.08	9
+4	1	MC_ROLLRATE_D	0.008	9
+4	1	MC_ROLLRATE_K	1.5	9
+4	1	MC_PITCH_P	4	9
+4	1	MC_PITCHRATE_P	0.16	9
+4	1	MC_PITCHRATE_I	0.08	9
+4	1	MC_PITCHRATE_D	0.008	9
+4	1	MC_PITCHRATE_K	1.5	9
+4	1	MC_YAW_P	0.8	9
+4	1	MC_YAWRATE_P	0.56	9
+4	1	MC_YAWRATE_I	0.025	9
+4	1	MC_YAWRATE_K	1.2	9
+4	1	MC_YAWRATE_D	0	9
+4	1	MC_YAWRATE_FF	0	9
+4	1	MC_YAW_TQ_CUTOFF	2	9
+4	1	MC_YAW_WEIGHT	0.4	9
+4	1	MC_YAWRATE_MAX	60	9
+4	1	MC_YR_INT_LIM	0.3	9

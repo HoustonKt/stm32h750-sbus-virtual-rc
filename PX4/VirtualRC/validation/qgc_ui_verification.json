@@ -1,0 +1,28 @@
+{
+  "date": "2026-12-03",
+  "qgc_version": "5.1.5 64-bit",
+  "system_id": 4,
+  "airframe": 4060,
+  "Radio_channels_displayed": 10,
+  "Radio_calibration_wizard_completed": true,
+  "RC_CHAN_CNT_saved": 10,
+  "Joystick_Enable": false,
+  "CH5_observed_highlighted_slots": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "CH5_raw_values": [
+    200,
+    520,
+    840,
+    1160,
+    1480,
+    1800
+  ],
+  "test_disarmed": true,
+  "physical_vehicle_id_1_not_modified": true
+}

@@ -1,0 +1,6 @@
+menuconfig MODULES_SIMULATION_VIRTUAL_RC
+    bool "virtual_rc"
+    default n
+    depends on PLATFORM_POSIX && BOARD_TESTING
+    help
+        SITL-only ten-channel raw SBUS UDP receiver.

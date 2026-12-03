@@ -1,0 +1,1308 @@
+diff --git a/Tools/virtual_rc/.gitignore b/Tools/virtual_rc/.gitignore
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a9e91a65c057be08dae1a6d18f810dbe7e8f4ca
+--- /dev/null
++++ b/Tools/virtual_rc/.gitignore
+@@ -0,0 +1,4 @@
++results/
++runtime/
++assets/
++__pycache__/
+diff --git a/Tools/virtual_rc/assets_manifest.json b/Tools/virtual_rc/assets_manifest.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..c50f4134e59f1153f3727afcea4721b2abc21980
+--- /dev/null
++++ b/Tools/virtual_rc/assets_manifest.json
+@@ -0,0 +1,57 @@
++[
++  {
++    "path": "assets/grassland_m6.sdf",
++    "bytes": 2169,
++    "sha256": "3be707b327e4c171456d38b0a4396e271f8ff6848fc7af0c8cb5d9b6ca8b4445"
++  },
++  {
++    "path": "assets/models/grassland/materials/textures/grassland.png",
++    "bytes": 53274627,
++    "sha256": "383300968f55a011b5af0487c830adbdb7a06c7ed7a3fdc3d974ddb36b2bf0e0"
++  },
++  {
++    "path": "assets/models/grassland/meshes/grassland.dae",
++    "bytes": 2893,
++    "sha256": "6acb91af73f82160bd9571827d93796e7e4bd83a907d0c46d530d0c90a412b22"
++  },
++  {
++    "path": "assets/models/grassland/model.config",
++    "bytes": 290,
++    "sha256": "5c9bbad529c0ba1f458bfda0438c4fb460474b11b2c7280ce882b0ab61e10256"
++  },
++  {
++    "path": "assets/models/grassland/model.sdf",
++    "bytes": 739,
++    "sha256": "a1ae4ed61f9b19c5d4803b0f2e93bc47c104a3090b9d73cbea0ac9699a001d4f"
++  },
++  {
++    "path": "assets/models/m6_1700/meshes/canopy.dae",
++    "bytes": 45788,
++    "sha256": "1e4f014e67cf33a9b74847fcf8060d37d98a76e9264ec0fa1ede1a026acca7a8"
++  },
++  {
++    "path": "assets/models/m6_1700/meshes/propeller.dae",
++    "bytes": 5611,
++    "sha256": "6c1ae5511ace01222de7354fce899dd9e7ed9d2feeecd234d9c15d54d51d0aef"
++  },
++  {
++    "path": "assets/models/m6_1700/model.config",
++    "bytes": 295,
++    "sha256": "57f1c2bbcdaeb52f37ae34a6c2085cdb294fc4e31bfc08fd901695649101633c"
++  },
++  {
++    "path": "assets/models/m6_1700/model.sdf",
++    "bytes": 40778,
++    "sha256": "13754dd9ed68cf28471ca92c9255dca7f4950468b58cb829d416ef383c9274ad"
++  },
++  {
++    "path": "assets/original_parameters_v117.bson",
++    "bytes": 866,
++    "sha256": "a9cfafc7d08913143ba7727ed27f66c03af86fadaf8be9dbf3bcfa78575bda07"
++  },
++  {
++    "path": "assets/px4/4060_gz_m6_1700",
++    "bytes": 2724,
++    "sha256": "8a1e707477711d9646b12acbb158db0b3e6136781d5f201bf033c55be2f4c377"
++  }
++]
+\ No newline at end of file
+diff --git a/Tools/virtual_rc/launch_sitl.py b/Tools/virtual_rc/launch_sitl.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2a024fe1983753768ad445592efe44d647eb9f6
+--- /dev/null
++++ b/Tools/virtual_rc/launch_sitl.py
+@@ -0,0 +1,276 @@
++#!/usr/bin/env python3
++"""Launch v1.18 M6 Gazebo SITL with optional UDP Virtual RC.
++
++Run inside Linux/WSL. CLI launches keep PX4 parameters and flight logs in Tools/virtual_rc/runtime.
++Gazebo runtime files remain temporary. Library callers stay isolated unless they
++explicitly supply state_dir. Ctrl+C stops this launch's processes only.
++"""
++import argparse
++import fcntl
++import ipaddress
++import json
++import os
++import resource
++from pathlib import Path
++import shutil
++import signal
++import socket
++import subprocess
++import tempfile
++import time
++
++ROOT = Path(__file__).resolve().parents[2]
++OUT = Path(__file__).resolve().parent/'assets'
++
++
++def detect_qgc_host():
++    """Windows endpoint for WSL NAT; localhost for mirrored/native Linux."""
++    if not os.environ.get('WSL_DISTRO_NAME'):
++        return '127.0.0.1'
++    if shutil.which('wslinfo'):
++        mode=subprocess.run(['wslinfo','--networking-mode'],capture_output=True,text=True,timeout=5).stdout.strip()
++        if mode=='mirrored': return '127.0.0.1'
++    result=subprocess.run(['ip','-j','-4','route','show','default'],capture_output=True,text=True,check=True,timeout=5)
++    for route in json.loads(result.stdout):
++        if route.get('gateway'): return str(ipaddress.IPv4Address(route['gateway']))
++    raise RuntimeError('Cannot find Windows host. Supply --qgc-host <Windows IPv4 address>.')
++
++
++class Simulation:
++    def __init__(self, px4_root=str(ROOT), headless=True, instance=3, qgc_host=None, qgc_port=14550, state_dir=None, virtual_rc=False, rc_port=14600, rc_bind='127.0.0.1'):
++        self.px4_root = Path(px4_root)
++        self.virtual_rc=virtual_rc
++        self.rc_port=rc_port
++        self.rc_bind=str(ipaddress.IPv4Address(rc_bind))
++        if not 1<=rc_port<=65535: raise ValueError('Invalid Virtual RC port')
++        # Prevent multi-GB core dumps if the installed renderer crashes at shutdown.
++        resource.setrlimit(resource.RLIMIT_CORE,(0,0))
++        self.headless, self.instance = headless, instance
++        self.qgc_host=str(ipaddress.IPv4Address(qgc_host)) if qgc_host else None
++        if not 1<=qgc_port<=65535: raise ValueError('Invalid QGC UDP port')
++        self.qgc_port=qgc_port
++        self.temp = tempfile.TemporaryDirectory(prefix='m6_1700_sitl_')
++        self.run_dir = Path(self.temp.name)
++        self.state_dir = Path(state_dir).expanduser().resolve() if state_dir is not None else None
++        self.work_dir = self.state_dir if self.state_dir is not None else self.run_dir/'work'
++        self.state_lock = None
++        self.processes, self.handles = [], []
++        self.env = os.environ.copy()
++        if os.environ.get('WSL_DISTRO_NAME'):
++            # This workstation has a verified RTX 5060. An explicit environment
++            # choice still takes precedence; other systems can select their GPU.
++            self.env.setdefault('MESA_D3D12_DEFAULT_ADAPTER_NAME','NVIDIA')
++        self.env['GZ_PARTITION'] = f'm6_1700_{os.getpid()}'
++        self.env['GZ_SIM_RESOURCE_PATH'] = str(OUT/'models') + ':' + self.env.get('GZ_SIM_RESOURCE_PATH','')
++        self.env['PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION'] = 'python'
++        self.exit_codes = {}
++
++    def prepare_work_dir(self):
++        """Reuse persistent PX4 rootfs data; lock it against concurrent launches."""
++        self.work_dir.mkdir(parents=True, exist_ok=True)
++        if self.state_dir is not None and self.state_lock is None:
++            lock = open(self.state_dir/'.launch.lock', 'a+')
++            try:
++                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++            except BlockingIOError as exc:
++                lock.close()
++                raise RuntimeError(f'PX4 state directory is already in use: {self.state_dir}') from exc
++            self.state_lock = lock
++        # PX4 recreates its etc symlink on each start. Refuse an unrelated real
++        # directory rather than silently running stale startup scripts.
++        etc = self.work_dir/'etc'
++        if etc.exists() and not etc.is_symlink():
++            raise RuntimeError(f'Expected PX4-managed etc symlink, found another entry: {etc}')
++        return self.work_dir
++
++    def start(self, console=False):
++        build = self.px4_root/'build'/'px4_sitl_default'
++        binary = build/'bin'/'px4'
++        if not binary.is_file(): raise RuntimeError(f'PX4 binary missing: {binary}')
++        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
++            try: probe.bind(('0.0.0.0',18570+self.instance))
++            except OSError as exc:
++                raise RuntimeError(f'UDP {18570+self.instance} is already in use. Stop the existing instance before launching another.') from exc
++        # Startup scripts are private copies; persistent user data is separate
++        # from both these transient scripts and the PX4 repository/build.
++        work = self.prepare_work_dir()
++        rootfs = self.run_dir/'rootfs'; rootfs.mkdir()
++        shutil.copytree(build/'etc',rootfs/'etc')
++        shutil.copy2(OUT/'px4'/'4060_gz_m6_1700',rootfs/'etc'/'init.d-posix'/'airframes')
++        # Persistent profiles are separate for RC and ordinary joystick operation.
++        self.env['PX4_PARAM_COM_RC_IN_MODE']='0' if self.virtual_rc else '1'
++        if self.virtual_rc:
++            script=rootfs/'etc/init.d-posix/rcS'
++            script.write_text(script.read_text()+chr(10)+f'virtual_rc start -p {self.rc_port} -b {self.rc_bind} -t 250'+chr(10))
++        if not (work/'parameters.bson').exists() and not (work/'parameters_backup.bson').exists():
++            metadata=json.loads((build/'parameters.json').read_text())
++            params={p['name']:p for p in metadata['parameters']}
++            for line in (Path(__file__).parent/'tuned_attitude.params').read_text().splitlines():
++                if not line or line.startswith('#'): continue
++                fields=line.split();name=fields[2];value=float(fields[3]);meta=params[name]
++                if not meta.get('min',float('-inf'))<=value<=meta.get('max',float('inf')):
++                    raise RuntimeError(f'Tuning parameter out of v1.18 range: {name}')
++                self.env['PX4_PARAM_'+name]=str(value)
++            if self.virtual_rc:
++                defaults={'RC_MAP_ROLL':1,'RC_MAP_PITCH':2,'RC_MAP_THROTTLE':3,'RC_MAP_YAW':4,
++                          'RC_MAP_FLTMODE':5,'RC_MAP_AUX1':6,'RC_MAP_AUX2':7,
++                          'RC_MAP_AUX3':8,'RC_MAP_AUX4':9,'RC_MAP_AUX5':10,
++                          'COM_FLTMODE1':1,'COM_FLTMODE2':2,'COM_FLTMODE3':8,
++                          'COM_FLTMODE4':3,'COM_FLTMODE5':4,'COM_FLTMODE6':5}
++                for name,value in defaults.items(): self.env['PX4_PARAM_'+name]=str(value)
++        if self.qgc_host:
++            # Change only this run's copied GCS startup command. Offboard ports
++            # remain separate; no LAN broadcast and no PX4 repository edits.
++            rc=rootfs/'etc'/'init.d-posix'/'px4-rc.mavlink'
++            source=rc.read_text()
++            old='mavlink start -x -u $udp_gcs_port_local -r 4000000 -f'
++            if source.count(old)!=1: raise RuntimeError('Unrecognized PX4 GCS startup command; check PX4 version.')
++            new=old+f' -t {self.qgc_host} -o {self.qgc_port}'
++            rc.write_text(source.replace(old,new))
++            self.env['PX4_PARAM_COM_RC_IN_MODE']='0' if self.virtual_rc else '1'
++            self.env['PX4_PARAM_MIS_TAKEOFF_ALT']='3'
++        self.env.update(PX4_SYS_AUTOSTART='4060',PX4_SIMULATOR='gz',PX4_SIM_MODEL='gz_m6_1700',
++                        PX4_GZ_WORLD='grassland_m6',PX4_GZ_MODEL_NAME='m6_1700',PX4_GZ_STANDALONE='1')
++        self.env['PATH'] = str(build/'bin') + ':' + self.env.get('PATH','')
++        gzlog = open(self.run_dir/'gazebo.log','w'); self.handles.append(gzlog)
++        command = ['gz','sim','-r','-v','3',str(OUT/'grassland_m6.sdf')]
++        if self.headless: command[2:2] = ['-s','--headless-rendering']
++        else:
++            gui_default=Path('/usr/share/gz/gz-sim8/gui/gui.config')
++            if gui_default.exists():
++                config=gui_default.read_text().replace('<camera_pose>-6 0 6 0 0.5 0</camera_pose>',
++                    '<camera_pose>3 -4 2.8 0 0.4145068746 2.214297436</camera_pose>')
++                # Use the same Gazebo partition as the scene; no ROS bridge needed.
++                config += '''
++<plugin filename="ImageDisplay" name="Down camera">
++  <gz-gui>
++    <title>Down camera - live</title>
++    <property type="string" key="state">docked</property>
++  </gz-gui>
++  <topic>/m6_1700/down_camera</topic>
++  <topic_picker>true</topic_picker>
++</plugin>
++'''
++                (self.run_dir/'gui.config').write_text(config)
++                command.extend(['--gui-config',str(self.run_dir/'gui.config')])
++        self.gz = subprocess.Popen(command,cwd=OUT,env=self.env,stdout=gzlog,stderr=subprocess.STDOUT,start_new_session=True)
++        self.processes.append(('gazebo',self.gz))
++        # Wait for the world service rather than relying on a fixed render startup delay.
++        deadline=time.monotonic()+60
++        while time.monotonic()<deadline:
++            if self.gz.poll() is not None: raise RuntimeError('Gazebo exited at startup: '+self.log('gazebo'))
++            try:
++                services=subprocess.run(['gz','service','-l'],env=self.env,capture_output=True,text=True,timeout=5).stdout
++                if '/world/grassland_m6/scene/info' in services: break
++            except subprocess.TimeoutExpired: pass
++            time.sleep(.5)
++        else: raise RuntimeError('Gazebo world did not become ready: '+self.log('gazebo'))
++        pxlog = None
++        if not console:
++            pxlog = open(self.run_dir/'px4.log','w'); self.handles.append(pxlog)
++        self.px4 = subprocess.Popen([str(binary),str(rootfs/'etc'),'-w',str(work),'-i',str(self.instance),
++                                     '-s','etc/init.d-posix/rcS'],cwd=work,env=self.env,
++                                    stdin=None if console else subprocess.PIPE,stdout=pxlog,
++                                    stderr=None if console else subprocess.STDOUT,start_new_session=not console)
++        self.processes.append(('px4',self.px4)); self.console=console
++        return self
++
++    def log(self,name):
++        path=self.run_dir/f'{name}.log'
++        return path.read_text(errors='replace') if path.exists() else ''
++
++    def check_alive(self):
++        for name,p in self.processes:
++            if p.poll() is not None: raise RuntimeError(f'{name} exited unexpectedly ({p.returncode}):\n{self.log(name)[-6000:]}')
++
++    def close(self):
++        for name,p in reversed(self.processes):
++            if p.poll() is None:
++                try:
++                    if name=='gazebo':
++                        # Request orderly server shutdown before falling back to signals.
++                        try:
++                            subprocess.run(['gz','service','-s','/server_control','--reqtype','gz.msgs.ServerControl',
++                                            '--reptype','gz.msgs.Boolean','--timeout','2000','--req','stop: true'],
++                                           env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=4)
++                            p.wait(timeout=8)
++                            self.exit_codes[name]=p.returncode
++                            continue
++                        except subprocess.TimeoutExpired: pass
++                    if name=='px4' and getattr(self,'console',False): p.send_signal(signal.SIGINT)
++                    else: os.killpg(p.pid,signal.SIGINT)
++                    p.wait(timeout=12)
++                except subprocess.TimeoutExpired:
++                    if name=='px4' and getattr(self,'console',False): p.kill()
++                    else: os.killpg(p.pid,signal.SIGKILL)
++                    try: p.wait(timeout=8)
++                    except subprocess.TimeoutExpired: self.exit_codes[name]='kill-pending'; continue
++                except ProcessLookupError: pass
++            self.exit_codes[name]=p.returncode
++        for f in self.handles: f.close()
++
++    def cleanup(self):
++        # Never release a profile or remove runtime scripts under a live child.
++        if any(p.poll() is None for _,p in self.processes):
++            raise RuntimeError('Refusing cleanup while simulation processes are still running')
++        try:
++            self.temp.cleanup()
++        finally:
++            if self.state_lock is not None:
++                self.state_lock.close()
++                self.state_lock = None
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--headless',action='store_true',help='server only, still renders camera using EGL')
++    parser.add_argument('--px4-root',default=str(ROOT))
++    parser.add_argument('--virtual-rc',action='store_true')
++    parser.add_argument('--rc-port',type=int,default=14600)
++    parser.add_argument('--rc-bind',default='127.0.0.1')
++    parser.add_argument('--instance',type=int,default=3)
++    parser.add_argument('--qgc-host',default='auto',help='Windows IPv4 address; default detects WSL host')
++    parser.add_argument('--qgc-port',type=int,default=14550)
++    parser.add_argument('--no-qgc',action='store_true',help='isolated test without the Windows ground station')
++    parser.add_argument('--no-console',action='store_true',help='write PX4 console to temporary log')
++    parser.add_argument('--state-dir',type=Path,help='persistent PX4 work directory; default Tools/virtual_rc/runtime/<mode>/instance_<id>')
++    parser.add_argument('--ephemeral',action='store_true',help='isolated disposable session; parameters and flight logs are not retained')
++    args=parser.parse_args()
++    if args.ephemeral and args.state_dir is not None:
++        parser.error('--ephemeral and --state-dir cannot be used together')
++    qgc_host=None if args.no_qgc else (detect_qgc_host() if args.qgc_host=='auto' else args.qgc_host)
++    state_dir=None if args.ephemeral else (args.state_dir if args.state_dir is not None else Path(__file__).parent/'runtime'/('virtual_rc' if args.virtual_rc else 'normal')/f'instance_{args.instance}')
++    sim=Simulation(args.px4_root,args.headless,args.instance,qgc_host,args.qgc_port,state_dir=state_dir,virtual_rc=args.virtual_rc,rc_port=args.rc_port,rc_bind=args.rc_bind)
++    try:
++        print('Starting M6-1700 stage 1. Ctrl+C to stop. PX4 console follows.',flush=True)
++        print(f'Temporary logs: {sim.run_dir}',flush=True)
++        if sim.state_dir is not None:
++            print(f'Persistent PX4 data: {sim.state_dir}',flush=True)
++            print(f'Parameters: {sim.work_dir/"parameters.bson"}; flight logs: {sim.work_dir/"log"}',flush=True)
++            if not (sim.work_dir/'parameters.bson').exists() and not (sim.work_dir/'parameters_backup.bson').exists():
++                print('First launch: checked attitude tuning is seeded; calibrate Radio in QGC, then param save.',flush=True)
++        else:
++            print('EPHEMERAL session: parameters and flight logs will be deleted on exit.',flush=True)
++        print(f'Gazebo partition: {sim.env["GZ_PARTITION"]}; MAVLink API UDP: {14540+min(args.instance,9)}',flush=True)
++        if qgc_host: print(f'QGC: PX4 UDP {18570+args.instance} -> {qgc_host}:{args.qgc_port}; system ID {args.instance+1}',flush=True)
++        sim.start(console=not args.no_console)
++        while all(p.poll() is None for _,p in sim.processes): time.sleep(.5)
++        for name,p in sim.processes:
++            if p.poll() not in (None,0): print(f'{name} exited with code {p.returncode}: {sim.log(name)[-2000:]}',flush=True)
++    except KeyboardInterrupt: pass
++    except Exception as exc: print(str(exc),flush=True); raise
++    finally:
++        sim.close()
++        print(f'Process exit codes: {sim.exit_codes}',flush=True)
++        if sim.state_dir is not None:
++            logdir=sim.state_dir/'launch_logs'/time.strftime('%Y%m%d_%H%M%S')
++            logdir.mkdir(parents=True,exist_ok=True)
++            for name in ['px4','gazebo']:
++                (logdir/f'{name}.log').write_text(sim.log(name))
++            print(f'Launch logs saved: {logdir}',flush=True)
++        sim.cleanup()
++        if sim.state_dir is not None:
++            print(f'PX4 parameters and flight logs retained: {sim.state_dir}',flush=True)
++
++
++if __name__=='__main__': main()
+diff --git a/Tools/virtual_rc/protocol_test.cpp b/Tools/virtual_rc/protocol_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e75fad17f330d1e8f76ac2179dc50a59447544c5
+--- /dev/null
++++ b/Tools/virtual_rc/protocol_test.cpp
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#include "../../src/modules/simulation/virtual_rc/Protocol.hpp"
++#include <cassert>
++#include <cstdio>
++int main()
++{
++	vrc::Freshness f; vrc::Frame a{}; a.seq = 0xfffffffe; a.sample_us = 1000000;
++	assert(f.accept(a, 2000000, 250000));
++	assert(!f.accept(a, 2100000, 250000)); // duplicate
++	--a.seq; assert(!f.accept(a, 2110000, 250000)); // backwards
++	a.seq = 0xffffffff; a.sample_us += 20000; assert(f.accept(a, 2020000, 250000));
++	a.seq = 0; a.sample_us += 20000; assert(f.accept(a, 2040000, 250000)); // wrap
++	a.seq = 1; assert(!f.accept(a, 2060000, 250000)); // new sequence, stale sample
++	a.sample_us += 20000; assert(!f.accept(a, 2500000, 250000)); // queued delayed data
++	a.sample_us = 1500000; assert(f.accept(a, 2500000, 250000)); // genuine recovery
++	a.seq = 2; a.sample_us = 9000000; assert(!f.accept(a, 2520000, 250000)); // clock leap
++	uint8_t b[44] {}; vrc::Frame d{};
++	assert(!vrc::decode(b, 44, d)); assert(!vrc::decode(b, 43, d)); assert(!vrc::decode(b, 45, d));
++	// Known CRC vector, valid packet, and strict field/range validation.
++	const uint8_t vector[] = "123456789";
++	assert(vrc::crc(vector, 9) == 0xcbf43926u);
++	b[0] = 'V'; b[1] = 'R'; b[2] = 'C'; b[3] = '1'; b[4] = 1; b[6] = 10; b[12] = 1;
++	auto seal = [&b]() { auto c = vrc::crc(b, 40); for (unsigned i = 0; i < 4; ++i) { b[40 + i] = c >> (8 * i); } };
++	seal(); assert(vrc::decode(b, 44, d));
++	b[20] = 255; b[21] = 7; seal(); assert(vrc::decode(b, 44, d) && d.ch[0] == 2047);
++	b[20] = 0; b[21] = 8; seal(); assert(!vrc::decode(b, 44, d)); b[21] = 0;
++	b[4] = 2; seal(); assert(!vrc::decode(b, 44, d)); b[4] = 1;
++	b[5] = 4; seal(); assert(!vrc::decode(b, 44, d)); b[5] = 0;
++	b[6] = 9; seal(); assert(!vrc::decode(b, 44, d)); b[6] = 10;
++	b[7] = 1; seal(); assert(!vrc::decode(b, 44, d)); b[7] = 0;
++	b[12] = 0; seal(); assert(!vrc::decode(b, 44, d)); b[12] = 1;
++	seal(); b[40] ^= 1; assert(!vrc::decode(b, 44, d));
++	std::puts("protocol ordering/wrap/stale-time/recovery/size checks PASS");
++}
+diff --git a/Tools/virtual_rc/readme.md b/Tools/virtual_rc/readme.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..660e3e6272764348c0f286b699cb452cd1f883f5
+--- /dev/null
++++ b/Tools/virtual_rc/readme.md
+@@ -0,0 +1,256 @@
++# PX4 v1.18.0 SITL + Virtual RC
++
++原验证日期为 2026-12-03，使用 WSL2 SITL 和合成输入。
++
++## 1. 基线和启动方式
++
++基于官方 PX4 v1.18.0，提交 `935addf1d6bec6e955b155494a52e7eb4b750eb3`。下文保留原 M6 场景的配置和验证步骤。运行 M6 需自备 `assets/` 中的资源。如果只装了官方 Gazebo 模型，请按发布包根目录 README 使用 `gz_x500`。
++
++本记录中的 `results/` 是原工作区生成的日志目录。发布包的 `validation/` 汇总了协议、集成和 QGC 测试证据。
++
++## 2. 一键启动
++
++先打开 Windows 上的 QGC，再将示例里的发行版和 PX4 路径替换为实际值。PowerShell 中运行：
++
++```powershell
++wsl -d Ubuntu-22.04 -- bash /home/your-user/PX4-Autopilot-v1.18-virtual-rc/Tools/virtual_rc/start_virtual_rc.sh
++```
++
++这个命令启动草地 Gazebo、M6 六旋翼、PX4 v1.18 和 Virtual RC 接收模块。默认显示 Gazebo 窗口及下视相机面板；PX4 控制台留在当前终端。接收模块不会自行产生操纵数据，测试发送器需要在另一个终端运行。
++
++普通 SITL 入口：
++
++```powershell
++wsl -d Ubuntu-22.04 -- bash /home/your-user/PX4-Autopilot-v1.18-virtual-rc/Tools/virtual_rc/start_normal_sitl.sh
++```
++
++普通模式不开启 Virtual RC，`COM_RC_IN_MODE=1`；Virtual RC 模式固定 `COM_RC_IN_MODE=0`。普通模式可以按原来的方式使用 QGC Joystick。两种模式的参数目录独立，默认 instance=3、MAVLink system ID=4，不能同时占用同一实例端口。
++
++启动器自动识别 WSL NAT 的 Windows 网关，发送 MAVLink 到 Windows UDP 14550。可覆盖：
++`--qgc-host <WindowsIPv4> --qgc-port 14550`。
++`--no-qgc` 用于隔离测试；`--no-console` 将 PX4 控制台写入日志；`--headless` 运行无界面 EGL 渲染（见已知限制）。
++保留 `MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA` 默认设置，用户已有环境变量优先。
++
++**QGC 同时存在实体机时，先在 Fly 顶部的载具选择器明确选择飞机 4，再进入 Configure。仅勾选多机列表不等于切换活动载具。** 本次实际验证时实体载具 1 也在列表中，未对它执行校准或修改参数。
++
++退出时在启动终端按 Ctrl+C，脚本只结束自己创建的进程。不要在仿真运行期间重新链接 PX4 二进制，避免 Linux 的 `Text file busy`。
++
++## 3. 模拟十通道
++
++在另一个 PowerShell 终端进入 WSL：
++
++```powershell
++wsl -d Ubuntu-22.04
++```
++
++以下为 WSL Bash 命令：
++
++```bash
++cd /home/your-user/PX4-Autopilot-v1.18-virtual-rc/Tools/virtual_rc
++python3 set_rc.py --preset neutral
++python3 send_rc.py --control-file runtime/control.json
++```
++
++默认 50 Hz，十路都是原始 SBUS 数值；CH3 保持低油门。发送器运行期间，在第三个 WSL 终端调整文件：
++
++```bash
++cd /home/your-user/PX4-Autopilot-v1.18-virtual-rc/Tools/virtual_rc
++python3 set_rc.py --ch 5=520
++python3 set_rc.py --ch 6=1800 --ch 10=1400
++python3 set_rc.py --flags 2
++python3 set_rc.py --preset neutral
++```
++
++这些命令只改变测试发送器的模拟输入，不直接写飞控参数。发送器按采样时钟不断产生新测试帧；固定摇杆位置仍是新采样。它不连接 USB/HID，也不读取当前电脑上的真实遥控器。
++
++其他测试方式（每次更换发送器前需重启接收模块）：
++
++```bash
++python3 send_rc.py --pattern modes --seconds 20
++python3 send_rc.py --pattern sweep --seconds 20
++python3 send_rc.py --failsafe-after 5 --seconds 10
++python3 send_rc.py --freeze-after 5 --seconds 10
++```
++
++`calibrate` 波形模式仅用于连续端点运动测试；QGC 逐轴向导请使用下面的确定性预设，不要用所有轴同时变化的正弦波。
++
++## 4. QGC Radio 校准与六档模式
++
++1. 选择仿真载具 4，确认 Summary 中 SYS ID=4、airframe=4060、固件1.18.0。
++2. Configure → Joystick：取消 Enable。本次检查时已经关闭。
++3. Configure → Radio（遥控器）：Raw Channel Monitor 应显示1～10。
++4. 启动上述 `--control-file` 发送器，保持飞机未解锁。点击 Calibrate，按向导进行。
++5. 在第三个 WSL 终端，随向导提示逐个执行：
++
++| 向导要求 | 命令参数（接在 python3 set_rc.py 后） |
++|---|---|
++| 油门最低、其它摇杆回中 | --preset neutral |
++| 油门最高 | --preset throttle_high |
++| 油门最低 | --preset neutral |
++| 偏航最右、最左 | --preset yaw_right；然后 --preset yaw_left |
++| 横滚最右、最左 | --preset roll_right；然后 --preset roll_left |
++| 俯仰前推、后拉 | --preset pitch_forward；然后 --preset pitch_back |
++| 所有开关/旋钮走满量程 | --preset switches_high；然后 --preset neutral |
++
++每一步保持约2秒，观察 QGC 自动跳到下一步。最后按 Next 写入参数，PX4 控制台执行 `param save`。本次已经完整走过向导并验证 `RC_CHAN_CNT=10` 已保存；QGC 实际保存的端点为 MIN=1000、MAX=1999（输入原生转换低端为999），CH2_REV=-1，详情见 `results/qgc_calibration_px4.txt`。未来真实遥控器必须重新按实际通道方向和端点校准，不能照搬模拟预设。
++
++默认映射：CH1 roll、CH2 pitch、CH3 throttle、CH4 yaw、CH5 六档模式；CH6～CH10 对应 AUX1～AUX5。QGC Radio 主页面可能只提供 AUX1/2 快捷项，其他映射可在 Parameters 中查 `RC_MAP_AUX3/4/5`。
++
++| CH5原始SBUS | 等效PWM | 档位 | 初始配置 |
++|---:|---:|---:|---|
++| 200 | 999 | 1 | Altitude（定高） |
++| 520 | 1199 | 2 | Position（定点） |
++| 840 | 1399 | 3 | Stabilized（自稳） |
++| 1160 | 1599 | 4 | Mission（任务） |
++| 1480 | 1799 | 5 | Hold（保持） |
++| 1800 | 1999 | 6 | Return（返航） |
++
++在 Flight Modes 页，切换这些值应依次高亮1～6档，本次已逐项观察通过。实际飞行模式是否允许进入，仍受定位、任务和 PX4 状态机条件约束；档位识别通过不代表已完成对应模式飞行测试。没有加载任务时 Mission 可能被拒绝。
++
++辅助动作继续使用原生 `RC_MAP_*`，例如 Return/Loiter/Arm/Payload 开关；参数遥调继续使用 `RC_MAP_PARAM1/2/3` 和原生参数映射。自定义程序可订阅 `rc_channels`、`manual_control_setpoint.aux1..5` 或原生开关消息，并自行实现状态/边沿逻辑。本模块只提供真实 RC 输入路径，不把 UDP 包变成任意 shell 命令，也没有实现撒播器动作程序。本阶段未验证所有辅助动作的执行效果。
++
++## 5. UDP VRC1 协议
++
++一个 UDP 数据报就是一帧，**固定44字节，小端序**，无 JSON、无分包、不附加换行。UDP14600是接收机端口，和 QGC 的 MAVLink UDP14550不同。
++
++| 偏移 | 字节数 | 内容 |
++|---:|---:|---|
++| 0 | 4 | ASCII `VRC1` |
++| 4 | 1 | 协议版本=1 |
++| 5 | 1 | flags：bit0=frame_lost，bit1=failsafe，其余位必须为0 |
++| 6 | 1 | channel_count=10 |
++| 7 | 1 | reserved=0 |
++| 8 | 4 | uint32 frame_seq，模2^32递增 |
++| 12 | 8 | uint64 sample_time_us，源端单调采样时间，非0 |
++| 20 | 20 | CH1～CH10，各uint16，值域0～2047 |
++| 40 | 4 | 前40字节的CRC-32/IEEE，等同Python zlib.crc32 |
++
++Python 参考实现是 `send_rc.py:packet()`：
++
++```python
++body = struct.pack("<4sBBBBIQ10H",
++                   b"VRC1", 1, flags, 10, 0,
++                   sequence & 0xffffffff, sample_time_us, *channels)
++datagram = body + struct.pack("<I", zlib.crc32(body) & 0xffffffff)
++```
++
++数值必须为原始 SBUS 11位值，不能先转换成1000～2000微秒再发送。本实现把10路值打包进标准25字节SBUS帧，调用**未修改的 PX4 `src/lib/rc/sbus.cpp` 中 `sbus_parse()`**，因此与该版本原生解码一致。该版本整数偏移下约为：
++`PWM = lround(raw * 0.625) + 874`，例如200→999、1000→1499、1800→1999。完整0～2047约对应874～2153；实际遥控行程以校准结果为准。
++
++发布 `input_rc` 的 `channel_count=10`，其余通道65535，RSSI/link quality未知，`input_source=PX4FMU_SBUS(9)`。这是复用SBUS语义，并非声称连接了物理UART接收机。没有修改uORB消息定义。
++
++### 顺序、超时和恢复规则
++
++- 默认绑定127.0.0.1:14600；`virtual_rc start -p 14600 -b 127.0.0.1 -t 250` 可修改；timeout允许50～2000ms。
++- 第一个结构合法的新帧锁定发送方IP和源UDP端口；其他来源计入foreign并丢弃。
++- 仅接受 `0 < uint32(new_seq-old_seq) < 2^31` 且 sample_time_us严格递增的包，支持正常序号回绕。
++- 使用源采样时钟和接收端 CLOCK_MONOTONIC_RAW 的相对偏移检测排队旧帧/时钟大跳变；与最低观测偏移相差超过timeout时拒绝。
++- 重复帧、倒序帧、CRC/长度/范围错误、冻结采样时间、异源包，都不能更新最后有效信号时间。
++- failsafe位立即置失联；frame_lost帧计数但不刷新有效信号时间。持续丢帧也进入超时。
++- 连续250ms没有有效帧后发布rc_lost/rc_failsafe；周期检查约10ms，失联心跳约50ms。飞控最终RC失联动作还有 `COM_RC_LOSS_T` 等原生策略，不等于250ms后立即执行返航。
++- 同一发送器同一时钟持续递增的新鲜数据可自动恢复。超时后仍保留防重放窗口，**不会为了恢复而接受旧序号**。
++- 发送器重启/换源端口/MCU重启时，先停止发送器，再在PX4控制台 `virtual_rc stop`、`virtual_rc start ...`，然后重开发送器。脚本与接收器也可以一起重启。
++- `stop` 会先发布一次失联；不使用MAVLink Joystick或RC_OVERRIDE绕过这一链路。
++
++边界：没有源端时钟同步时，第一帧的绝对年龄不可判断；相对时钟策略不能识别“桥接器给缓存旧值伪造新采样时间和序号”。长时间源时钟漂移可能最终触发拒绝，本阶段未做数小时漂移试验。CRC只防传输错误，不提供身份认证；默认只绑定本机回环地址。
++
++## 6. STM32 USB CDC → Windows UDP Bridge
++
++STM32 工程提供板端 USB CDC 和 Windows 转发器。发送端须遵守以下约定。
++
++1. 在真正收到一帧SBUS时产生/保留序号和源采样时间，保持原始10通道及SBUS状态位。
++2. 转发时保留源帧标识；不要每20ms给缓存旧帧换新序号、换新时间。否则接收端无法知道物理遥控器已断链。
++3. MCU若只有32位计时器，应扩展到连续64位微秒；在一段接收会话内不允许重置源时钟。
++4. 单个持续UDP socket发送44字节协议帧。MCU/桥接器重启时按前节重启SITL接收模块。
++5. WSL NAT环境下，将包发往WSL的IPv4地址；启动时绑定该地址：
++
++```bash
++ip -4 addr show eth0
++./start_virtual_rc.sh --rc-bind <WSL的IPv4地址> --rc-port 14600
++```
++
++Windows localhost到WSL的UDP可达性与网络模式有关，不假定NAT下自动转发。此端口与QGC连接独立；本次没有更改Windows防火墙或网络设置。
++
++## 7. 参数、日志与文件
++
++以下路径相对 `Tools/virtual_rc`：
++
++- `runtime/virtual_rc/instance_3/parameters.bson`：本次QGC校准及调参持久状态。
++- `runtime/normal/instance_3/`：普通模式独立状态（第一次实际普通启动时建立）。
++- 各profile下 `log/`：PX4 ULog；`launch_logs/<timestamp>/`：Gazebo及后台PX4启动日志，时间使用WSL环境时区。
++- `--state-dir` 可指定其它持久目录；`--ephemeral` 的临时状态会在退出删除。
++- `tuned_attitude.params`：原工程已有横滚/俯仰/偏航20项整定值，仅在新profile首次创建时加载，并按v1.18参数元数据检查范围。**不会每次覆盖后续QGC修改**。
++- `assets/models/`、`assets/grassland_m6.sdf`、`assets/px4/`：从原工作空间复制到WSL的草地、六旋翼及自定义airframe。
++- 新WSL场景修正了原世界级PosePublisher挂载位置，移到M6模型；Windows原模型和影像没改。
++- `assets/original_parameters_v117.bson`：旧参数备份，未整包导入新版本。
++- `results/qgc_calibrated_v118.bson`：本次校准后的v1.18备份。
++- `assets_manifest.json`：迁移后资源的大小和SHA256。资源、测试结果与运行状态被本目录.gitignore排除，但实体文件全部在WSL中；备份整个目录时应包含这些文件，不能只复制Git补丁。
++
++原生链路：
++
++```text
++UDP VRC1 → virtual_rc → 原生sbus_parse → input_rc
++      → 原生rc_update → rc_channels / manual_control_input / manual_control_switches
++      → 原生manual_control → manual_control_setpoint → 飞控控制器
++      → 原生MAVLink RC_CHANNELS → QGC Radio
++```
++
++已检查 `src/drivers/rc_input`、`src/lib/rc`、`src/modules/mavlink/mavlink_receiver.cpp`、`src/modules/rc_update`。已有MAVLink RC_CHANNELS_OVERRIDE可发布input_rc，但接收的是PWM且缺少此次要求的SBUS原值、源采样时间、重复包/失联状态语义。因此新增小型UDP入口，同时复用原生SBUS解码和下游RC链路。
++
++模块文件：
++`src/modules/simulation/virtual_rc/{VirtualRC.cpp,Protocol.hpp,CMakeLists.txt,Kconfig}`。
++只在 `boards/px4/sitl/default.px4board` 开启；Kconfig限制POSIX测试板，CMake进一步限制 `px4_sitl`。没有改实体板卡配置。
++
++## 8. 编译与复测
++
++先停止仿真，再编译：
++
++```bash
++cd /home/your-user/PX4-Autopilot-v1.18-virtual-rc
++git submodule update --init --recursive
++make px4_sitl_default -j4
++c++ -std=c++17 -Wall -Wextra -Werror Tools/virtual_rc/protocol_test.cpp -o /tmp/vrc_protocol_test
++/tmp/vrc_protocol_test
++python3 Tools/virtual_rc/test_integration.py
++python3 Tools/virtual_rc/test_smoke.py
++```
++
++不要并行运行编译和上述仿真测试。集成测试使用临时profile、instance8、UDP14608；不连接Windows QGC、不解锁。smoke测试读取本次已校准的instance3 profile，校验保存值；它不是面向任意未校准新安装的通用测试。重调参数后需要相应更新它的预期值。
++
++PX4的 `pxh>` 中：
++
++```text
++ver all
++virtual_rc status
++listener input_rc -n 5
++listener rc_channels -n 5
++listener manual_control_setpoint -n 5
++listener manual_control_switches -n 5
++param show COM_RC_IN_MODE
++param show RC_CHAN_CNT
++param save
++```
++
++正常发送时：channel_count=10、rc_lost=false、rc_failsafe=false；校准后manual_control_setpoint.valid=true且data_source=1。停止发送或冻结数据后失联；恢复新的有效采样后恢复。
++
++模块维护命令：
++
++```text
++virtual_rc stop
++virtual_rc start -p 14600 -b 127.0.0.1 -t 250
++virtual_rc status
++```
++
++## 9. 实际验证结果与限制
++
++已完成并保存证据：
++
++- 完整编译、最终增量编译成功，协议测试通过（CRC标准向量、长度、版本、保留位、数值范围、重复/倒序/回绕、冻结采样和时钟跳变）。
++- 实际Gazebo+PX4集成测试 **30项通过**，详见 `results/integration_results.json`、`listeners.log`、`integration_px4.log`。
++- QGC 5.1.5 Radio十通道实时显示、完整逐轴校准、CH5六个档位高亮全部实际验证；`results/qgc_ui_verification.json`为观察记录，`qgc_calibration_px4.txt`为PX4读回证据。
++- 普通Gazebo图形启动成功，实际读取1280×960 RGB_INT8下视图像，原始一帧3686400字节（JSON base64为4915200字节）。
++- 重启后RC_CHAN_CNT、通道映射、端点/反向、MC_ROLLRATE_P=.16、MC_PITCHRATE_P=.16、MC_YAW_P=.8均保留；见 `results/smoke_results.json`。
++
++**尚存问题，不声称全部无错误：** 本机Gazebo8.11.0在退出阶段，无界面渲染复现返回-11；图形模式一次返回0、另一次返回1，并记录Ruby启动包装器 `killProcess: No such process`。PX4正常退出码为0，运行期间的相机/RC测试通过。具体渲染/进程退出根因未定位，日志已保留；smoke中的runtime_pass只代表启动/运行检查通过，不包含退出码全为0。还有原模型的motorNumber废弃提示、gz_frame_id扩展标签提示，未把这些提示当成飞行验收通过。
++
++未开展：解锁/起飞和飞行品质测试、任务/返航飞行验证、真实STM32/USB/Windows桥接链路测试、长期网络压力/时钟漂移测试、全部辅助/自定义程序动作测试。整定值沿用原工程，并不表示已完成v1.18飞行重新整定。
+diff --git a/Tools/virtual_rc/send_rc.py b/Tools/virtual_rc/send_rc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd631f5841b769b365a59d4f30bf17aea16e7d38
+--- /dev/null
++++ b/Tools/virtual_rc/send_rc.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python3
++"""VRC1 test transmitter. Channels are RAW SBUS, not PWM microseconds."""
++import argparse
++import json
++from pathlib import Path
++import math
++import socket
++import struct
++import time
++import zlib
++
++def packet(seq, channels, flags=0, sample_us=None):
++    if len(channels)!=10 or any(not 0<=v<=2047 for v in channels):
++        raise ValueError("exactly ten raw SBUS channels in 0..2047 required")
++    if flags & ~3: raise ValueError("unknown flags")
++    stamp=time.monotonic_ns()//1000 if sample_us is None else sample_us
++    body=struct.pack("<4sBBBBIQ10H",b"VRC1",1,flags,10,0,seq&0xffffffff,stamp,*channels)
++    return body+struct.pack("<I",zlib.crc32(body)&0xffffffff)
++
++def main():
++    ap=argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--host",default="127.0.0.1");ap.add_argument("--port",type=int,default=14600)
++    ap.add_argument("--rate",type=float,default=50);ap.add_argument("--seconds",type=float,default=0)
++    ap.add_argument("--channels",default="1000,1000,200,1000,200,200,200,200,200,200")
++    ap.add_argument("--pattern",choices=["hold","sweep","modes","calibrate"],default="hold")
++    ap.add_argument("--flags",type=int,choices=[0,1,2,3],default=0)
++    ap.add_argument("--freeze-after",type=float,help="repeat exactly the last frame after N seconds")
++    ap.add_argument("--failsafe-after",type=float,help="send new frames with failsafe flag after N seconds")
++    ap.add_argument("--bind-port",type=int,default=0)
++    ap.add_argument("--control-file",type=Path,help="JSON channels/flags updated atomically; invalid file stops sender")
++    args=ap.parse_args()
++    if not 1<=args.rate<=200 or not 1<=args.port<=65535: ap.error("rate 1..200; port 1..65535")
++    base=[int(v) for v in args.channels.split(",")];packet(0,base)
++    sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);sock.bind(("0.0.0.0",args.bind_port))
++    start=time.monotonic();seq=0;previous=None
++    print("Sending VRC1 from",sock.getsockname(),"to",(args.host,args.port),flush=True)
++    print("Restart virtual_rc when restarting this sender (peer/sequence/source clock lock). Ctrl+C simulates loss.",flush=True)
++    try:
++        while not args.seconds or time.monotonic()-start<args.seconds:
++            t=time.monotonic()-start;ch=base.copy()
++            if args.pattern=="sweep":
++                # Low throttle retained; primary/auxiliary axes exercise independently.
++                for i in [0,1,3,5,6,7,8,9]: ch[i]=round(1000+700*math.sin(t*.7+i))
++            elif args.pattern=="modes": ch[4]=[200,520,840,1160,1480,1800][int(t/3)%6]
++            elif args.pattern=="calibrate":
++                # Do NOT use while armed. See README for deterministic QGC calibration control.
++                for i in range(10): ch[i]=round(1000+800*math.sin(t*.6+i*.2))
++            control={}
++            if args.control_file:
++                control=json.loads(args.control_file.read_text())
++                ch=control.get("channels",ch)
++            flags=control.get("flags",args.flags) | (2 if args.failsafe_after is not None and t>=args.failsafe_after else 0)
++            if previous is None or args.freeze_after is None or t<args.freeze_after:
++                previous=packet(seq,ch,flags);seq=(seq+1)&0xffffffff
++            sock.sendto(previous,(args.host,args.port));time.sleep(1/args.rate)
++    except KeyboardInterrupt: pass
++    finally: sock.close()
++if __name__=="__main__":main()
+diff --git a/Tools/virtual_rc/set_rc.py b/Tools/virtual_rc/set_rc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4706e2a47593a582390cc3a8d52c724757d8cb5
+--- /dev/null
++++ b/Tools/virtual_rc/set_rc.py
+@@ -0,0 +1,37 @@
++#!/usr/bin/env python3
++"""Adjust the running test sender through its atomic JSON control file."""
++import argparse
++import json
++from pathlib import Path
++
++PRESETS = {
++    'neutral': [1000,1000,200,1000,200,200,200,200,200,200],
++    'throttle_high': [1000,1000,1800,1000,200,200,200,200,200,200],
++    'yaw_right': [1000,1000,200,1800,200,200,200,200,200,200],
++    'yaw_left': [1000,1000,200,200,200,200,200,200,200,200],
++    'roll_right': [1800,1000,200,1000,200,200,200,200,200,200],
++    'roll_left': [200,1000,200,1000,200,200,200,200,200,200],
++    'pitch_forward': [1000,200,200,1000,200,200,200,200,200,200],
++    'pitch_back': [1000,1800,200,1000,200,200,200,200,200,200],
++    'switches_high': [1000,1000,200,1000,1800,1800,1800,1800,1800,1800],
++}
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--file',type=Path,default=Path(__file__).parent/'runtime/control.json')
++    parser.add_argument('--preset',choices=PRESETS)
++    parser.add_argument('--ch',action='append',default=[],help='CH=value, e.g. --ch 5=520')
++    parser.add_argument('--flags',type=int,choices=[0,1,2,3])
++    args=parser.parse_args()
++    state=json.loads(args.file.read_text()) if args.file.exists() else {'channels':PRESETS['neutral'].copy(),'flags':0}
++    if args.preset: state={'channels':PRESETS[args.preset].copy(),'flags':0}
++    for assignment in args.ch:
++        c,v=map(int,assignment.split('='))
++        if not 1<=c<=10 or not 0<=v<=2047: parser.error('CH must be 1..10; raw SBUS 0..2047')
++        state['channels'][c-1]=v
++    if args.flags is not None: state['flags']=args.flags
++    args.file.parent.mkdir(parents=True,exist_ok=True)
++    temp=args.file.with_suffix('.tmp')
++    temp.write_text(json.dumps(state))
++    temp.replace(args.file)
++    print(json.dumps(state))
++if __name__=='__main__':main()
+diff --git a/Tools/virtual_rc/start_normal_sitl.sh b/Tools/virtual_rc/start_normal_sitl.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..2d694060cf4ccab15540f55f6b6a4ba0fdebd8c3
+--- /dev/null
++++ b/Tools/virtual_rc/start_normal_sitl.sh
+@@ -0,0 +1,4 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
++exec python3 launch_sitl.py "$@"
+diff --git a/Tools/virtual_rc/start_virtual_rc.sh b/Tools/virtual_rc/start_virtual_rc.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..1022a07bac5702d85bb179b582f33fa4b691a6be
+--- /dev/null
++++ b/Tools/virtual_rc/start_virtual_rc.sh
+@@ -0,0 +1,4 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
++exec python3 launch_sitl.py --virtual-rc "$@"
+diff --git a/Tools/virtual_rc/test_integration.py b/Tools/virtual_rc/test_integration.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0efd775586537a662238d27d3cdfff54a8d7b14a
+--- /dev/null
++++ b/Tools/virtual_rc/test_integration.py
+@@ -0,0 +1,115 @@
++#!/usr/bin/env python3
++"""Real PX4 process integration tests, Gazebo clock, without arming."""
++import json,os,re,shutil,socket,subprocess,tempfile,threading,time
++from pathlib import Path
++from send_rc import packet
++ROOT=Path(__file__).resolve().parents[2]
++OUT=Path(__file__).parent/'results'
++BIN=ROOT/'build/px4_sitl_default/bin'
++def main():
++    OUT.mkdir(exist_ok=True)
++    results=[]
++    (OUT/'listeners.log').write_text('')
++    with tempfile.TemporaryDirectory(prefix='vrc_integration_') as tmp:
++        work=Path(tmp)
++        from launch_sitl import Simulation
++        sim=Simulation(headless=True,instance=8,virtual_rc=True,rc_port=14608,state_dir=work)
++        sim.start(console=False)
++        env=sim.env;proc=sim.px4
++        def cmd(name,*args):
++            return subprocess.run([str(BIN/('px4-'+name)),'--instance','8',*args],env=env,cwd=work,
++                                  capture_output=True,text=True,timeout=8)
++        def topic(name):
++            r=cmd('listener',name,'-n','1')
++            with open(OUT/'listeners.log','a') as f:f.write(chr(10)+name+chr(10)+r.stdout+r.stderr)
++            assert r.returncode==0,(name,r.stdout,r.stderr)
++            return r.stdout.replace('True','true').replace('False','false')
++        def value(text,key):
++            for line in text.splitlines():
++                if line.strip().startswith(key+':'): return line.strip().split(':',1)[1].strip()
++            raise AssertionError((key,text))
++        def check(name,ok,detail=''):
++            results.append(dict(name=name,pass_=bool(ok),detail=detail))
++            assert ok,(name,detail)
++        state={'channels':[200,1000,200,1400,200,300,500,700,1500,1700],'flags':0,'mode':'normal'}
++        stop=threading.Event()
++        sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);sock.bind(('127.0.0.1',0))
++        foreign=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
++        def send():
++            seq=0;previous=None
++            while not stop.is_set():
++                mode=state['mode']
++                if mode=='normal':
++                    previous=packet(seq,state['channels'],state['flags']);seq=(seq+1)&0xffffffff
++                    sock.sendto(previous,('127.0.0.1',14608))
++                elif mode=='foreign':
++                    foreign.sendto(packet(seq,state['channels']),('127.0.0.1',14608));seq+=1
++                elif mode=='duplicate' and previous:sock.sendto(previous,('127.0.0.1',14608))
++                elif mode=='badcrc' and previous:sock.sendto(previous[:-1]+bytes([previous[-1]^255]),('127.0.0.1',14608))
++                elif mode=='old' and previous:sock.sendto(packet((seq-20)&0xffffffff,state['channels']),('127.0.0.1',14608))
++                elif mode=='frozen_sample' and previous:
++                    import struct
++                    sock.sendto(packet(seq,state['channels'],sample_us=struct.unpack_from('<Q',previous,12)[0]),('127.0.0.1',14608));seq+=1
++                time.sleep(.02)
++        th=None
++        try:
++            for _ in range(600):
++                if proc.poll() is not None:raise RuntimeError(sim.log('px4'))
++                if 'native SBUS -> input_rc' in sim.log('px4'):break
++                time.sleep(.1)
++            else:raise RuntimeError('PX4 startup timeout')
++            for c in range(1,11):
++                for suffix,v in [('MIN',999),('MAX',1999),('TRIM',1499)]:
++                    cmd('param','set',f'RC{c}_{suffix}',str(v))
++            cmd('param','set','RC_CHAN_CNT','10')
++            time.sleep(.5)
++            check('starts_without_sender_lost','rc_lost: true' in topic('input_rc'))
++            th=threading.Thread(target=send);th.start();time.sleep(1)
++            raw=topic('input_rc')
++            expected=[int(v*.625+.5)+874 for v in state['channels']]
++            actual=[int(v) for v in value(raw,'values').strip('[]').replace(',',' ').split()]
++            check('ten_channels_native_sbus_pwm',actual[:10]==expected and value(raw,'channel_count')=='10',str(actual))
++            check('valid_signal','rc_lost: false' in raw and 'rc_failsafe: false' in raw)
++            channels=topic('rc_channels');manual=topic('manual_control_setpoint')
++            check('native_rc_update',value(channels,'channel_count')=='10',channels)
++            check('native_manual_control','valid: true' in manual,manual)
++            slots=[]
++            for ch in [200,520,840,1160,1480,1800]:
++                state['channels'][4]=ch;time.sleep(.35)
++                slots.append(int(value(topic('manual_control_switches'),'mode_slot')))
++            check('CH5_six_slots',slots==[1,2,3,4,5,6],str(slots))
++            # Explicit fail flag invalidates immediately and cannot refresh valid timestamp.
++            state['flags']=2;time.sleep(.08);raw=topic('input_rc')
++            check('explicit_failsafe','rc_failsafe: true' in raw)
++            stamp=value(raw,'timestamp_last_signal').split()[0];time.sleep(.15)
++            check('failsafe_does_not_refresh',value(topic('input_rc'),'timestamp_last_signal').split()[0]==stamp)
++            state['flags']=0;time.sleep(.4)
++            for mode in ['duplicate','old','frozen_sample','badcrc','silence','foreign']:
++                stamp=value(topic('input_rc'),'timestamp_last_signal').split()[0]
++                state['mode']=mode;time.sleep(.5);raw=topic('input_rc')
++                check(mode+'_times_out','rc_lost: true' in raw,raw)
++                # Last frame may race transition, but must remain unchanged throughout loss.
++                frozen=value(raw,'timestamp_last_signal').split()[0];time.sleep(.1)
++                check(mode+'_cannot_refresh',value(topic('input_rc'),'timestamp_last_signal').split()[0]==frozen)
++                state['mode']='normal';time.sleep(.4)
++                check(mode+'_fresh_recovery','rc_lost: false' in topic('input_rc'))
++            state['flags']=1;time.sleep(.5)
++            check('persistent_frame_drop_times_out','rc_lost: true' in topic('input_rc'))
++            state['flags']=0;time.sleep(.4)
++            status=cmd('virtual_rc','status');check('status_counters','accepted=' in status.stdout,status.stdout)
++            stop.set();th.join();th=None
++            cmd('virtual_rc','stop')
++            check('stop_publishes_loss','rc_lost: true' in topic('input_rc'))
++            check('restart',cmd('virtual_rc','start','-p','14608').returncode==0)
++            cmd('virtual_rc','stop')
++        finally:
++            stop.set()
++            if th:th.join(timeout=2)
++            sock.close();foreign.close()
++            sim.close()
++            for name in ['px4','gazebo']:
++                (OUT/f'integration_{name}.log').write_text(sim.log(name))
++            sim.cleanup()
++            (OUT/'integration_results.json').write_text(json.dumps(results,indent=2))
++    print(json.dumps(results,indent=2))
++if __name__=='__main__':main()
+diff --git a/Tools/virtual_rc/test_smoke.py b/Tools/virtual_rc/test_smoke.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..546bbbaeb84d8ff496b90001524ed33be34f3869
+--- /dev/null
++++ b/Tools/virtual_rc/test_smoke.py
+@@ -0,0 +1,69 @@
++#!/usr/bin/env python3
++"""Smoke test GUI normal launch, camera frames, and calibrated RC profile reload."""
++import json
++import re
++import subprocess
++import tempfile
++import time
++from pathlib import Path
++from launch_sitl import Simulation, ROOT
++
++HERE=Path(__file__).parent
++OUT=HERE/'results'
++
++def main():
++    OUT.mkdir(exist_ok=True)
++    results=[]
++    with tempfile.TemporaryDirectory(prefix='vrc_smoke_') as temp:
++        for mode in ['normal','virtual_rc']:
++            state=Path(temp) if mode=='normal' else HERE/'runtime/virtual_rc/instance_3'
++            sim=Simulation(headless=(mode!='normal'),instance=3,state_dir=state,virtual_rc=(mode=='virtual_rc'))
++            report={'mode':mode,'headless':sim.headless}
++            try:
++                sim.start(console=False)
++                def cmd(name,*args):
++                    p=subprocess.run([str(ROOT/'build/px4_sitl_default/bin'/('px4-'+name)),
++                                      '--instance','3',*args],env=sim.env,cwd=sim.work_dir,
++                                      capture_output=True,text=True,timeout=10)
++                    return p
++                deadline=time.monotonic()+60
++                while time.monotonic()<deadline:
++                    sim.check_alive()
++                    if 'Startup script returned successfully' in sim.log('px4'):break
++                    time.sleep(.2)
++                else:raise RuntimeError('PX4 startup timeout')
++                report['COM_RC_IN_MODE']=cmd('param','show','-q','COM_RC_IN_MODE').stdout.strip()
++                assert report['COM_RC_IN_MODE']==('0' if mode=='virtual_rc' else '1')
++                report['receiver_status']=cmd('virtual_rc','status').stdout
++                if mode=='normal':
++                    assert 'not running' in report['receiver_status']
++                    image=subprocess.run(['gz','topic','-e','-n','1','-t','/m6_1700/down_camera','--json-output'],
++                                         env=sim.env,capture_output=True,text=True,timeout=30)
++                    assert image.returncode==0,(image.returncode,image.stderr)
++                    data=json.loads(image.stdout)
++                    report['camera']={k:v for k,v in data.items() if k!='data'}
++                    report['camera']['encoded_data_bytes']=len(data.get('data',''))
++                    assert int(data['width'])>0 and int(data['height'])>0 and len(data.get('data',''))>100
++                else:
++                    expected={'RC_CHAN_CNT':10,'RC_MAP_FLTMODE':5,'RC1_MAX':1999,'RC2_REV':-1,
++                              'MC_ROLLRATE_P':.16,'MC_PITCHRATE_P':.16,'MC_YAW_P':.8}
++                    report['reloaded_parameters']={}
++                    for name,value in expected.items():
++                        actual=float(cmd('param','show','-q',name).stdout.strip())
++                        report['reloaded_parameters'][name]=actual
++                        assert abs(actual-value)<1e-5,(name,actual,value)
++                report['runtime_pass']=True
++            except Exception as exc:
++                report['runtime_pass']=False
++                report['error']=repr(exc)
++                raise
++            finally:
++                sim.close()
++                report['exit_codes']=sim.exit_codes
++                for name in ['px4','gazebo']:
++                    (OUT/f'smoke_{mode}_{name}.log').write_text(sim.log(name))
++                sim.cleanup()
++                results.append(report)
++                (OUT/'smoke_results.json').write_text(json.dumps(results,indent=2))
++    print(json.dumps(results,indent=2))
++if __name__=='__main__':main()
+diff --git a/Tools/virtual_rc/tuned_attitude.params b/Tools/virtual_rc/tuned_attitude.params
+new file mode 100644
+index 0000000000000000000000000000000000000000..264ead07777d651090b12867b6adf12720304420
+--- /dev/null
++++ b/Tools/virtual_rc/tuned_attitude.params
+@@ -0,0 +1,25 @@
++# M6 SITL only. Firmware 49febef5ca10e621f95a595591087fd956dbae9a.
++# Roll/pitch AND yaw. Filename retained for existing links.
++# Rate P/I/D and K form one set; do not multiply again.
++# Yaw candidate uses K=1.2 P=0.56 I=0.025 (range-safe equivalent gains).
++# Original log: log_0_2026-10-26-15-57-50.ulg
++4	1	MC_ROLL_P	4	9
++4	1	MC_ROLLRATE_P	0.16	9
++4	1	MC_ROLLRATE_I	0.08	9
++4	1	MC_ROLLRATE_D	0.008	9
++4	1	MC_ROLLRATE_K	1.5	9
++4	1	MC_PITCH_P	4	9
++4	1	MC_PITCHRATE_P	0.16	9
++4	1	MC_PITCHRATE_I	0.08	9
++4	1	MC_PITCHRATE_D	0.008	9
++4	1	MC_PITCHRATE_K	1.5	9
++4	1	MC_YAW_P	0.8	9
++4	1	MC_YAWRATE_P	0.56	9
++4	1	MC_YAWRATE_I	0.025	9
++4	1	MC_YAWRATE_K	1.2	9
++4	1	MC_YAWRATE_D	0	9
++4	1	MC_YAWRATE_FF	0	9
++4	1	MC_YAW_TQ_CUTOFF	2	9
++4	1	MC_YAW_WEIGHT	0.4	9
++4	1	MC_YAWRATE_MAX	60	9
++4	1	MC_YR_INT_LIM	0.3	9
+diff --git a/boards/px4/sitl/default.px4board b/boards/px4/sitl/default.px4board
+index a12a562a087ecba69d3e3ceb4a6f0a61d650d084..7d71725188bb541b772568dcdbb4a57f09bfbd1f 100644
+--- a/boards/px4/sitl/default.px4board
++++ b/boards/px4/sitl/default.px4board
+@@ -87,3 +87,4 @@ CONFIG_EXAMPLES_PX4_SIMPLE_APP=y
+ CONFIG_EXAMPLES_WORK_ITEM=y
+ CONFIG_MODULES_SPACECRAFT=n
+ CONFIG_MAVLINK_DIALECT="development"
++CONFIG_MODULES_SIMULATION_VIRTUAL_RC=y
+diff --git a/src/modules/simulation/virtual_rc/CMakeLists.txt b/src/modules/simulation/virtual_rc/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cd64b25899f5b3e58e4e3067dee9e5db1e6e9a2
+--- /dev/null
++++ b/src/modules/simulation/virtual_rc/CMakeLists.txt
+@@ -0,0 +1,6 @@
++# SITL-only UDP receiver. Never build on hardware targets.
++if(NOT PX4_BOARD STREQUAL "px4_sitl")
++  message(FATAL_ERROR "virtual_rc is restricted to px4_sitl")
++endif()
++px4_add_module(MODULE modules__simulation__virtual_rc MAIN virtual_rc
++  SRCS VirtualRC.cpp DEPENDS rc)
+diff --git a/src/modules/simulation/virtual_rc/Kconfig b/src/modules/simulation/virtual_rc/Kconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fed19390882953b128f467c846eea5f5acaec08
+--- /dev/null
++++ b/src/modules/simulation/virtual_rc/Kconfig
+@@ -0,0 +1,6 @@
++menuconfig MODULES_SIMULATION_VIRTUAL_RC
++    bool "virtual_rc"
++    default n
++    depends on PLATFORM_POSIX && BOARD_TESTING
++    help
++        SITL-only ten-channel raw SBUS UDP receiver.
+diff --git a/src/modules/simulation/virtual_rc/Protocol.hpp b/src/modules/simulation/virtual_rc/Protocol.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..066efa0abde1fb839c19aad1e3a3910d0cae73bc
+--- /dev/null
++++ b/src/modules/simulation/virtual_rc/Protocol.hpp
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#pragma once
++#include <cstdint>
++#include <cstddef>
++namespace vrc
++{
++constexpr size_t SIZE = 44;
++inline uint32_t u32(const uint8_t *p)
++{
++	return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
++}
++inline uint64_t u64(const uint8_t *p) { return u32(p) | uint64_t(u32(p + 4)) << 32; }
++inline uint32_t crc(const uint8_t *p, size_t n)
++{
++	uint32_t c = 0xffffffffu;
++
++	for (size_t i = 0; i < n; ++i) {
++		c ^= p[i];
++
++		for (unsigned b = 0; b < 8; ++b) { c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u))); }
++	}
++
++	return ~c;
++}
++struct Frame { uint32_t seq{}; uint64_t sample_us{}; uint16_t ch[10] {}; uint8_t flags{}; };
++inline bool decode(const uint8_t *p, size_t n, Frame &f)
++{
++	if (n != SIZE || p[0] != 'V' || p[1] != 'R' || p[2] != 'C' || p[3] != '1' ||
++	    p[4] != 1 || (p[5] & ~3u) || p[6] != 10 || p[7] != 0 || crc(p, 40) != u32(p + 40)) { return false; }
++
++	f.seq = u32(p + 8); f.sample_us = u64(p + 12); f.flags = p[5];
++
++	if (!f.sample_us || f.sample_us > INT64_MAX / 2) { return false; }
++
++	for (unsigned i = 0; i < 10; ++i) {
++		f.ch[i] = uint16_t(p[20 + 2 * i]) | uint16_t(p[21 + 2 * i]) << 8;
++
++		if (f.ch[i] > 2047) { return false; }
++	}
++
++	return true;
++}
++// Sequence wraps modulo 2^32; stream/source clock must not reset during a receiver session.
++class Freshness
++{
++public:
++	bool accept(const Frame &f, uint64_t now, uint64_t timeout)
++	{
++		if (_seen) {
++			const uint32_t delta = f.seq - _seq;
++
++			if (delta == 0 || delta >= 0x80000000u || f.sample_us <= _sample) { return false; }
++
++			// Map source clock to receiver wall monotonic clock using lowest observed transport delay.
++			const int64_t offset = int64_t(now) - int64_t(f.sample_us);
++
++			if (offset > _offset + int64_t(timeout) || offset < _offset - int64_t(timeout)) { return false; }
++
++			if (offset < _offset) { _offset = offset; }
++
++			skipped = delta - 1;
++
++		} else {
++			_offset = int64_t(now) - int64_t(f.sample_us); skipped = 0;
++		}
++
++		_seq = f.seq; _sample = f.sample_us; _seen = true; return true;
++	}
++	uint32_t skipped{};
++private:
++	bool _seen{}; uint32_t _seq{}; uint64_t _sample{}; int64_t _offset{};
++};
++}
+diff --git a/src/modules/simulation/virtual_rc/VirtualRC.cpp b/src/modules/simulation/virtual_rc/VirtualRC.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bbe56f894d3bc174a8a2e67d79a389f5e9ebbac
+--- /dev/null
++++ b/src/modules/simulation/virtual_rc/VirtualRC.cpp
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: BSD-3-Clause
++// SITL-only receiver; UDP transport terminates here, all RC mapping remains native PX4.
++#include <px4_platform_common/module.h>
++#include <px4_platform_common/getopt.h>
++#include <px4_platform_common/tasks.h>
++#include <drivers/drv_hrt.h>
++#include <uORB/Publication.hpp>
++#include <uORB/topics/input_rc.h>
++#include <lib/rc/sbus.h>
++#include <arpa/inet.h>
++#include <sys/socket.h>
++#include <poll.h>
++#include <unistd.h>
++#include <ctime>
++#include <cerrno>
++#include <cstdlib>
++#include <cstring>
++#include <atomic>
++#include <cmath>
++#include "Protocol.hpp"
++
++class VirtualRC : public ModuleBase
++{
++public:
++	static Descriptor desc;
++	static int spawn(int argc, char *argv[])
++	{
++		desc.task_id = px4_task_spawn_cmd("virtual_rc", SCHED_DEFAULT, SCHED_PRIORITY_DEFAULT, 4096, trampoline, argv);
++
++		if (desc.task_id < 0) { desc.task_id = -1; return -errno; } return 0;
++	}
++	static int trampoline(int argc, char *argv[])
++	{
++		return ModuleBase::run_trampoline_impl(desc, [](int ac, char *av[])->ModuleBase* { return create(ac, av); }, argc, argv);
++	}
++	static VirtualRC *create(int argc, char *argv[])
++	{
++		int index = 1, ch, port = 14600, timeout = 250; const char *arg = nullptr; const char *bind_ip = "127.0.0.1";
++
++		while ((ch = px4_getopt(argc, argv, "p:t:b:", &index, &arg)) != EOF) {
++			if (ch == 'b') { bind_ip = arg; continue; }
++
++			char *end = nullptr; long v = arg ? strtol(arg, &end, 10) : -1;
++
++			if (!arg || end == arg || *end || v < 1 || v > 65535) { PX4_ERR("invalid argument"); return nullptr; }
++
++			if (ch == 'p') { port = int(v); } else if (ch == 't' && v >= 50 && v <= 2000) { timeout = int(v); }
++
++			else { PX4_ERR("usage: start -p PORT -t 50..2000 -b IPV4"); return nullptr; }
++		}
++
++		auto *obj = new VirtualRC(port, timeout);
++
++		if (!obj) { return nullptr; }
++
++		sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(port);
++
++		if (inet_pton(AF_INET, bind_ip, &address.sin_addr) != 1) { delete obj; return nullptr; }
++
++		obj->_fd = socket(AF_INET, SOCK_DGRAM, 0);
++
++		if (obj->_fd < 0 || bind(obj->_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
++			PX4_ERR("UDP bind failed (%d)", errno); delete obj; return nullptr;
++		}
++
++		PX4_INFO("UDP %s:%d, timeout %d ms; native SBUS -> input_rc", bind_ip, port, timeout); return obj;
++	}
++	VirtualRC(int port, int timeout): _port(port), _timeout(uint64_t(timeout) * 1000) {}
++	~VirtualRC() override { if (_fd >= 0) { ::close(_fd); } }
++	static int custom(int, char *[]) { return usage("unknown command"); }
++	static int usage(const char *reason = nullptr)
++	{
++		if (reason) { PX4_WARN("%s", reason); }
++
++		PRINT_MODULE_USAGE_NAME("virtual_rc", "simulation");
++		PRINT_MODULE_USAGE_COMMAND("start");
++		PRINT_MODULE_USAGE_PARAM_INT('p', 14600, 1, 65535, "UDP port", true);
++		PRINT_MODULE_USAGE_PARAM_INT('t', 250, 50, 2000, "Wall-clock timeout in ms", true);
++		PRINT_MODULE_USAGE_PARAM_STRING('b', "127.0.0.1", "IPV4", "Bind IPv4; use WSL eth0 IP for Windows bridge", true);
++		PRINT_MODULE_USAGE_DEFAULT_COMMANDS(); return 0;
++	}
++	int print_status() override
++	{
++		PX4_INFO("port=%d accepted=%u invalid=%u stale=%u foreign=%u lost=%s", _port,
++			 _accepted.load(), _invalid.load(), _stale.load(), _foreign.load(), _lost.load() ? "yes" : "no"); return 0;
++	}
++	void run() override
++	{
++		input_rc_s msg{};
++		msg.input_source = input_rc_s::RC_INPUT_SOURCE_PX4FMU_SBUS; // Deliberately reuse native SBUS semantics.
++		msg.rssi = -1; msg.link_quality = -1; msg.rssi_dbm = NAN; msg.rc_lost = true; msg.rc_failsafe = true;
++
++		for (auto &v : msg.values) { v = UINT16_MAX; }
++
++		uint64_t valid_wall = 0, last_publish = 0;
++		vrc::Freshness freshness; sockaddr_in peer{}; bool have_peer = false;
++
++		while (!should_exit()) {
++			pollfd pfd{_fd, POLLIN, 0}; const int ready =::poll(&pfd, 1, 10);
++
++			if (ready < 0 && errno != EINTR) { PX4_ERR("poll failed"); break; }
++
++			if (ready > 0 && (pfd.revents & POLLIN)) {
++				// Bounded work per loop prevents packet floods from starving timeout checks.
++				for (unsigned i = 0; i < 32; ++i) {
++					uint8_t bytes[256]; sockaddr_in from{}; socklen_t len = sizeof(from);
++					ssize_t n = recvfrom(_fd, bytes, sizeof(bytes), MSG_DONTWAIT | MSG_TRUNC, reinterpret_cast<sockaddr *>(&from), &len);
++
++					if (n < 0) { break; }
++
++					vrc::Frame frame{};
++
++					if (!vrc::decode(bytes, size_t(n), frame)) { ++_invalid; continue; }
++
++					if (have_peer && (peer.sin_addr.s_addr != from.sin_addr.s_addr || peer.sin_port != from.sin_port)) {
++						++_foreign; continue;
++					}
++
++					const uint64_t wall = wall_us();
++
++					if (!freshness.accept(frame, wall, _timeout)) { ++_stale; continue; }
++
++					peer = from; have_peer = true; ++_accepted;
++					// Pack ten raw 11-bit values and invoke the unchanged PX4 native decoder.
++					uint8_t sbus[25] {}; sbus[0] = 0x0f;
++
++					for (unsigned c = 0; c < 10; ++c) {
++						for (unsigned bit = 0; bit < 11; ++bit) {
++							if (frame.ch[c] & (1u << bit)) { unsigned k = c * 11 + bit; sbus[1 + k / 8] |= uint8_t(1u << (k % 8)); }
++						}
++					}
++
++					sbus[23] = uint8_t((frame.flags & 1u ? 4u : 0u) | (frame.flags & 2u ? 8u : 0u));
++					uint16_t count = 0; bool fail = false, drop = false; unsigned decoder_drops = 0;
++
++					if (!sbus_parse(wall, sbus, 25, msg.values, &count, &fail, &drop, &decoder_drops, 10) || count != 10) {
++						++_invalid; continue;
++					}
++
++					msg.channel_count = 10; ++msg.rc_total_frame_count;
++					uint32_t lost = freshness.skipped + (drop ? 1u : 0u);
++					msg.rc_lost_frame_count = uint16_t(msg.rc_lost_frame_count + (lost > 65535 ? 65535 : lost));
++					msg.rc_lost = fail || (drop && (!valid_wall || wall - valid_wall >= _timeout));
++					msg.rc_failsafe = msg.rc_lost;
++
++					if (!fail && !drop) { valid_wall = wall; msg.timestamp_last_signal = hrt_absolute_time(); }
++
++					msg.timestamp = hrt_absolute_time(); _pub.publish(msg); last_publish = wall; _lost = msg.rc_lost;
++				}
++			}
++
++			const uint64_t wall = wall_us();
++
++			if (!valid_wall || wall - valid_wall >= _timeout) {
++				msg.rc_lost = true; msg.rc_failsafe = true; _lost = true;
++
++				if (wall - last_publish >= 50000) { msg.timestamp = hrt_absolute_time(); _pub.publish(msg); last_publish = wall; }
++			}
++		}
++
++		msg.rc_lost = true; msg.rc_failsafe = true; msg.timestamp = hrt_absolute_time(); _pub.publish(msg);
++	}
++private:
++	static uint64_t wall_us()
++	{
++		// Use elapsed host time without WSL clock-rate corrections. VRC1
++		// compares this time with the independent MCU sampling clock.
++		timespec t{};
++		clock_gettime(CLOCK_MONOTONIC_RAW, &t);
++		return uint64_t(t.tv_sec) * 1000000 + uint64_t(t.tv_nsec) / 1000;
++	}
++	int _fd{-1}; int _port; uint64_t _timeout;
++	std::atomic<unsigned> _accepted{0}, _invalid{0}, _stale{0}, _foreign{0};
++	std::atomic<bool> _lost{true};
++	uORB::Publication<input_rc_s> _pub{ORB_ID(input_rc)};
++};
++ModuleBase::Descriptor VirtualRC::desc{spawn, custom, usage};
++extern "C" __EXPORT int virtual_rc_main(int argc, char *argv[]) { return ModuleBase::main(VirtualRC::desc, argc, argv); }
